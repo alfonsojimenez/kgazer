@@ -182,7 +182,14 @@ func (t *Tracker) RemoveTopic(cluster, topic string) {
 
 func (t *Tracker) StartWatermarkSync(ctx context.Context, cluster config.Cluster, interval time.Duration) {
 	go func() {
-		t.syncWatermarks(cluster)
+		c, err := newWatermarkConsumer(cluster)
+		if err != nil {
+			slog.Error("watermark sync: failed to create consumer", "cluster", cluster.Name, "error", err)
+			return
+		}
+		defer c.Close()
+
+		t.syncWatermarks(cluster, c)
 
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
@@ -191,13 +198,13 @@ func (t *Tracker) StartWatermarkSync(ctx context.Context, cluster config.Cluster
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				t.syncWatermarks(cluster)
+				t.syncWatermarks(cluster, c)
 			}
 		}
 	}()
 }
 
-func (t *Tracker) syncWatermarks(cluster config.Cluster) {
+func newWatermarkConsumer(cluster config.Cluster) (*kafka.Consumer, error) {
 	cfg := &kafka.ConfigMap{
 		"bootstrap.servers":  cluster.BootstrapServers,
 		"group.id":           fmt.Sprintf("kgazer-watermark-%s", cluster.Name),
@@ -206,14 +213,10 @@ func (t *Tracker) syncWatermarks(cluster config.Cluster) {
 	for k, v := range cluster.Properties {
 		cfg.SetKey(k, v)
 	}
+	return kafka.NewConsumer(cfg)
+}
 
-	c, err := kafka.NewConsumer(cfg)
-	if err != nil {
-		slog.Error("watermark sync: failed to create consumer", "cluster", cluster.Name, "error", err)
-		return
-	}
-	defer c.Close()
-
+func (t *Tracker) syncWatermarks(cluster config.Cluster, c *kafka.Consumer) {
 	meta, err := c.GetMetadata(nil, true, 10000)
 	if err != nil {
 		slog.Error("watermark sync: failed to get metadata", "cluster", cluster.Name, "error", err)

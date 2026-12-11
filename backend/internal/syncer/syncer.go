@@ -14,11 +14,21 @@ import (
 	"github.com/alfonsojimenez/kgazer/backend/internal/store"
 )
 
+// Start reuses one AdminClient for every sync. Creating and closing one per tick
+// crashed librdkafka (eonce->refcnt > 0 assertion) during broker disconnects.
 func Start(ctx context.Context, cluster config.Cluster, s *store.Store, t *status.Tracker, compactedOnly bool, interval time.Duration) {
 	t.Set(cluster.Name, status.Connecting)
 
 	go func() {
-		if err := sync(ctx, cluster, s, compactedOnly); err != nil {
+		admin, err := newAdminClient(cluster)
+		if err != nil {
+			slog.Error("creating syncer admin client failed", "cluster", cluster.Name, "error", err)
+			t.Set(cluster.Name, status.Disconnected)
+			return
+		}
+		defer admin.Close()
+
+		if err := sync(ctx, cluster, admin, s, compactedOnly); err != nil {
 			slog.Error("initial topic sync failed", "cluster", cluster.Name, "error", err)
 			t.Set(cluster.Name, status.Disconnected)
 		} else {
@@ -33,7 +43,7 @@ func Start(ctx context.Context, cluster config.Cluster, s *store.Store, t *statu
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if err := sync(ctx, cluster, s, compactedOnly); err != nil {
+				if err := sync(ctx, cluster, admin, s, compactedOnly); err != nil {
 					slog.Error("topic sync failed", "cluster", cluster.Name, "error", err)
 					t.Set(cluster.Name, status.Disconnected)
 				} else {
@@ -44,23 +54,21 @@ func Start(ctx context.Context, cluster config.Cluster, s *store.Store, t *statu
 	}()
 }
 
-func sync(ctx context.Context, cluster config.Cluster, s *store.Store, compactedOnly bool) error {
+func newAdminClient(cluster config.Cluster) (*kafka.AdminClient, error) {
 	cfg := &kafka.ConfigMap{
 		"bootstrap.servers": cluster.BootstrapServers,
 	}
 
 	for k, v := range cluster.Properties {
 		if err := cfg.SetKey(k, v); err != nil {
-			return fmt.Errorf("setting kafka property %s: %w", k, err)
+			return nil, fmt.Errorf("setting kafka property %s: %w", k, err)
 		}
 	}
 
-	admin, err := kafka.NewAdminClient(cfg)
-	if err != nil {
-		return fmt.Errorf("creating admin client: %w", err)
-	}
-	defer admin.Close()
+	return kafka.NewAdminClient(cfg)
+}
 
+func sync(ctx context.Context, cluster config.Cluster, admin *kafka.AdminClient, s *store.Store, compactedOnly bool) error {
 	metadata, err := admin.GetMetadata(nil, true, 10000)
 	if err != nil {
 		return fmt.Errorf("fetching metadata: %w", err)
