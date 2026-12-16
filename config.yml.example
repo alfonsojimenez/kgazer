@@ -22,3 +22,7 @@ kgazer:
     password: kgazer
     sslmode: disable
   compactedOnly: true
+  # MCP server for AI agents at /mcp (enabled by default)
+  # mcp:
+  #   enabled: true
+  #   token: change-me  # require "Authorization: Bearer <token>"; or set KGAZER_MCP_TOKEN

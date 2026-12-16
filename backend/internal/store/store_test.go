@@ -1115,3 +1115,173 @@ func TestListKeysLiveCount(t *testing.T) {
 		t.Errorf("expected total=2 with a 1-row page, got total=%d rows=%d", total, len(keys))
 	}
 }
+
+func TestValueRangesAndCountKeys(t *testing.T) {
+	s := setupTestDB(t)
+	ctx := context.Background()
+	cleanDB(t, s)
+
+	id, _, _ := s.UpsertTopic(ctx, "cluster-a", "campaigns", 1, true, "tid-campaigns")
+	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	msgs := []PendingMessage{
+		{TopicID: id, Key: "nov", Body: []byte(`{"createdAt":"2026-11-30T23:59:59Z","status":"active","budget":100,"meta":{"tier":"gold"}}`), Format: "json", Offset: 0, Timestamp: t0},
+		{TopicID: id, Key: "dec-1", Body: []byte(`{"createdAt":"2026-12-01T00:00:00Z","status":"draft","budget":9.5,"meta":{"tier":"gold"}}`), Format: "json", Offset: 1, Timestamp: t0},
+		{TopicID: id, Key: "dec-2", Body: []byte(`{"createdAt":"2026-12-15T10:00:00+01:00","status":"draft","budget":"n/a"}`), Format: "json", Offset: 2, Timestamp: t0},
+		{TopicID: id, Key: "dec-3", Body: []byte(`{"createdAt":"2026-12-31T23:00:00Z","status":"active","budget":250}`), Format: "json", Offset: 3, Timestamp: t0},
+		{TopicID: id, Key: "bad-date", Body: []byte(`{"createdAt":"yesterday","status":"draft"}`), Format: "json", Offset: 4, Timestamp: t0},
+		{TopicID: id, Key: "no-date", Body: []byte(`{"status":"active"}`), Format: "json", Offset: 5, Timestamp: t0},
+		{TopicID: id, Key: "jan", Body: []byte(`{"createdAt":"2027-01-01T00:00:00Z","status":"active"}`), Format: "json", Offset: 6, Timestamp: t0},
+		{TopicID: id, Key: "dec-deleted", Body: []byte(`{"createdAt":"2026-12-10T00:00:00Z","status":"draft"}`), Format: "json", Offset: 7, Timestamp: t0},
+		{TopicID: id, Key: "dec-deleted", Body: []byte(`null`), Format: "tombstone", Offset: 8, Timestamp: t0.Add(time.Hour)},
+	}
+	saveAsConsumer(t, s, msgs)
+
+	december := []ValueRange{{Path: []string{"createdAt"}, Gte: "2026-12-01T00:00:00Z", Lt: "2027-01-01T00:00:00Z"}}
+	keysOf := func(t *testing.T, p ListKeysParams) []string {
+		t.Helper()
+		p.Page, p.Limit = 1, 50
+		p.SortBy, p.SortDir = "offset", "asc"
+		keys, _, err := s.ListKeys(ctx, "cluster-a", "campaigns", p)
+		if err != nil {
+			t.Fatalf("ListKeys: %v", err)
+		}
+		names := make([]string, len(keys))
+		for i, k := range keys {
+			names[i] = k.Key
+		}
+		return names
+	}
+
+	t.Run("timestamp range compares instants and skips invalid values", func(t *testing.T) {
+		got := keysOf(t, ListKeysParams{ValueRanges: december})
+		want := []string{"dec-1", "dec-2", "dec-3"}
+		if fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Errorf("expected %v, got %v", want, got)
+		}
+	})
+
+	t.Run("numeric range skips non-numeric values", func(t *testing.T) {
+		got := keysOf(t, ListKeysParams{ValueRanges: []ValueRange{{Path: []string{"budget"}, Gt: float64(9)}}})
+		if fmt.Sprint(got) != "[nov dec-1 dec-3]" {
+			t.Errorf("expected [nov dec-1 dec-3], got %v", got)
+		}
+	})
+
+	t.Run("text range and nested path", func(t *testing.T) {
+		got := keysOf(t, ListKeysParams{ValueRanges: []ValueRange{{Path: []string{"meta", "tier"}, Gte: "g", Lt: "h"}}})
+		if fmt.Sprint(got) != "[nov dec-1]" {
+			t.Errorf("expected [nov dec-1], got %v", got)
+		}
+	})
+
+	t.Run("rejects bounds of mixed types and empty ranges", func(t *testing.T) {
+		mixed := ListKeysParams{ValueRanges: []ValueRange{{Path: []string{"budget"}, Gt: float64(1), Lt: "2026-12-01T00:00:00Z"}}, Page: 1, Limit: 10}
+		if _, _, err := s.ListKeys(ctx, "cluster-a", "campaigns", mixed); err == nil {
+			t.Error("expected an error for mixed bound types")
+		}
+		empty := ListKeysParams{ValueRanges: []ValueRange{{Path: []string{"budget"}}}, Page: 1, Limit: 10}
+		if _, _, err := s.ListKeys(ctx, "cluster-a", "campaigns", empty); err == nil {
+			t.Error("expected an error for a range without bounds")
+		}
+	})
+
+	t.Run("range applies to the historical value with as_of", func(t *testing.T) {
+		at := t0.Add(30 * time.Minute)
+		got := keysOf(t, ListKeysParams{ValueRanges: december, AsOf: &at})
+		if fmt.Sprint(got) != "[dec-1 dec-2 dec-3 dec-deleted]" {
+			t.Errorf("expected the not-yet-deleted key included, got %v", got)
+		}
+	})
+
+	t.Run("count without filters uses the cached key count", func(t *testing.T) {
+		if err := s.IncrementTopicStats(ctx, id, len(msgs), 8, t0, "json"); err != nil {
+			t.Fatalf("IncrementTopicStats: %v", err)
+		}
+		count, err := s.CountKeys(ctx, "cluster-a", "campaigns", ListKeysParams{}, nil, 50)
+		if err != nil || count.Total != 8 || count.Groups != nil {
+			t.Errorf("expected 8 keys and no groups, got %+v %v", count, err)
+		}
+	})
+
+	t.Run("count with range and group_by", func(t *testing.T) {
+		count, err := s.CountKeys(ctx, "cluster-a", "campaigns", ListKeysParams{ValueRanges: december}, []string{"status"}, 50)
+		if err != nil {
+			t.Fatalf("CountKeys: %v", err)
+		}
+		if count.Total != 3 || count.GroupsOmitted || fmt.Sprint(count.Groups) != "[{draft 2} {active 1}]" {
+			t.Errorf("expected 3 = draft 2 + active 1, got %+v", count)
+		}
+	})
+
+	t.Run("group_by caps groups but keeps the full total", func(t *testing.T) {
+		count, err := s.CountKeys(ctx, "cluster-a", "campaigns", ListKeysParams{Status: KeyStatusLive}, []string{"meta", "tier"}, 1)
+		if err != nil {
+			t.Fatalf("CountKeys: %v", err)
+		}
+		if count.Total != 7 || !count.GroupsOmitted || len(count.Groups) != 1 || count.Groups[0].Value != nil || count.Groups[0].Count != 5 {
+			t.Errorf("expected total 7 with the missing-field group (5) first and the rest omitted, got %+v", count)
+		}
+	})
+}
+
+func TestCountKeysGroupsArrayElements(t *testing.T) {
+	s := setupTestDB(t)
+	ctx := context.Background()
+	cleanDB(t, s)
+
+	id, _, _ := s.UpsertTopic(ctx, "cluster-a", "targeting", 1, true, "tid-targeting")
+	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	saveAsConsumer(t, s, []PendingMessage{
+		{TopicID: id, Key: "a", Body: []byte(`{"countries":["US","ES"]}`), Format: "json", Offset: 0, Timestamp: t0},
+		{TopicID: id, Key: "b", Body: []byte(`{"countries":["US"]}`), Format: "json", Offset: 1, Timestamp: t0},
+		{TopicID: id, Key: "c", Body: []byte(`{"countries":[]}`), Format: "json", Offset: 2, Timestamp: t0},
+		{TopicID: id, Key: "d", Body: []byte(`{"countries":"FR"}`), Format: "json", Offset: 3, Timestamp: t0},
+		{TopicID: id, Key: "e", Body: []byte(`{}`), Format: "json", Offset: 4, Timestamp: t0},
+	})
+
+	count, err := s.CountKeys(ctx, "cluster-a", "targeting", ListKeysParams{}, []string{"countries"}, 50)
+	if err != nil {
+		t.Fatalf("CountKeys: %v", err)
+	}
+	got := map[string]int{}
+	for _, g := range count.Groups {
+		raw, _ := json.Marshal(g.Value)
+		got[string(raw)] = g.Count
+	}
+	want := map[string]int{`"US"`: 2, `"ES"`: 1, `"FR"`: 1, `[]`: 1, `null`: 1}
+	if count.Total != 5 || fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("expected 5 keys with groups %v, got %d %v", want, count.Total, got)
+	}
+}
+
+func TestSimilarKeys(t *testing.T) {
+	s := setupTestDB(t)
+	ctx := context.Background()
+	cleanDB(t, s)
+
+	id, _, _ := s.UpsertTopic(ctx, "cluster-a", "reviews", 1, true, "tid-reviews")
+	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	saveAsConsumer(t, s, []PendingMessage{
+		{TopicID: id, Key: "\x01$source___123", Body: []byte(`{}`), Format: "json", Offset: 0, Timestamp: t0},
+		{TopicID: id, Key: "\x01$sourceX123", Body: []byte(`{}`), Format: "json", Offset: 1, Timestamp: t0},
+		{TopicID: id, Key: "Org-ABC", Body: []byte(`{}`), Format: "json", Offset: 2, Timestamp: t0},
+	})
+
+	similar := func(key string) []string {
+		t.Helper()
+		keys, err := s.SimilarKeys(ctx, "cluster-a", "reviews", key, 5)
+		if err != nil {
+			t.Fatalf("SimilarKeys: %v", err)
+		}
+		return keys
+	}
+	if got := similar("source___123"); len(got) != 1 || got[0] != "\x01$source___123" {
+		t.Errorf("expected underscores to match literally and the prefixed key to be found, got %q", got)
+	}
+	if got := similar("org-abc"); len(got) != 1 || got[0] != "Org-ABC" {
+		t.Errorf("expected a case-insensitive match, got %q", got)
+	}
+	if got := similar("100%"); len(got) != 0 {
+		t.Errorf("expected %% to match literally, got %q", got)
+	}
+}

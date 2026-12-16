@@ -35,6 +35,16 @@ type KGazerConfig struct {
 	DB            DBConfig      `yaml:"db"`
 	Topics        []TopicConfig `yaml:"topics"`
 	CompactedOnly *bool         `yaml:"compactedOnly"`
+	MCP           MCPConfig     `yaml:"mcp"`
+}
+
+type MCPConfig struct {
+	Enabled *bool  `yaml:"enabled"`
+	Token   string `yaml:"token"`
+}
+
+func (c MCPConfig) IsEnabled() bool {
+	return c.Enabled == nil || *c.Enabled
 }
 
 func (c KGazerConfig) IsCompactedOnly() bool {
@@ -124,6 +134,9 @@ func applyEnvOverrides(cfg *Config) {
 	}
 	if v := os.Getenv("KGAZER_DB_PASSWORD"); v != "" {
 		cfg.KGazer.DB.Password = v
+	}
+	if v := os.Getenv("KGAZER_MCP_TOKEN"); v != "" {
+		cfg.KGazer.MCP.Token = v
 	}
 	if v := os.Getenv("KGAZER_KAFKA_BOOTSTRAP_SERVERS"); v != "" {
 		for i := range cfg.Kafka.Clusters {

@@ -29,6 +29,7 @@ If you've ever needed to answer "what's the current value for this key?" or "wha
 - **Topic lifecycle** — Detects new topics, cleans up deleted topics and handles topic recreation transparently
 - **Re-consume** — Wipe stored data and re-consume a topic from the beginning with one click
 - **Kubernetes deployment** — Helm chart with bundled PostgreSQL or external database support
+- **MCP server for AI agents** — Let OpenCode, Claude Code, Cursor and other MCP clients query topics, keys, history and consumer lag (read-only)
 
 ## Quick Start
 
@@ -106,6 +107,47 @@ KGAZER_PORT_UI=3000 KGAZER_PORT_API=9090 KGAZER_PORT_DB=5433 docker compose up
 docker compose --profile test run --rm test          # Backend (Go)
 docker compose --profile test run --rm test-frontend  # Frontend (Vitest)
 ```
+
+## Connecting AI Agents (MCP)
+
+The backend serves a [Model Context Protocol](https://modelcontextprotocol.io) server at `/mcp` (Streamable HTTP), so AI agents can query KGazer directly. Every tool is read-only: agents cannot reset offsets, re-consume topics or delete data.
+
+| Tool | Description |
+|------|-------------|
+| `list_clusters` | Configured clusters and their connection status |
+| `list_topics` | Topics with counts and consumption progress, filterable by cluster and name |
+| `get_topic` | Topic details plus the JSON field paths found in its values |
+| `search_keys` | Search keys by key substring, exact value content (`{"status": "paused"}`), value ranges (`createdAt` within a month), live/deleted status or a past instant (`as_of`); optionally returns values or only selected `fields` |
+| `count_keys` | Count keys matching the same filters, optionally broken down by a field (`group_by: "status"`) |
+| `get_key` | Current value of a key |
+| `get_key_history` | Versions of a key, each with its field-level changes, optionally limited to selected `fields` |
+| `compare_keys` | Field-level diff of two keys, across topics or clusters |
+| `get_consumer_groups` | Consumer groups on a topic and their lag (queried live from Kafka) |
+
+Responses are paginated and large values are truncated (`max_value_bytes`), so a single call cannot flood the agent's context. Searches and counts give up after 20 seconds and ask the agent to narrow the filters. Range filters cannot use an index, so on very large topics combine them with `key_contains` or `value_contains`.
+
+Counts and filters look at each key's latest version. Deleted keys have no value, so value filters only match live keys.
+
+**OpenCode** (`opencode.json`):
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "kgazer": { "type": "remote", "url": "http://localhost:1899/mcp", "oauth": false }
+    }
+  }
+}
+```
+
+**Claude Code**:
+
+```bash
+claude mcp add --transport http kgazer http://localhost:1899/mcp
+```
+
+Other MCP clients need only the URL. To require a token, set `kgazer.mcp.token` (or `KGAZER_MCP_TOKEN`) and send `Authorization: Bearer <token>`; in OpenCode add `"headers": { "Authorization": "Bearer {env:KGAZER_MCP_TOKEN}" }`. Set a token whenever KGazer is reachable beyond your machine. Disable the endpoint with `kgazer.mcp.enabled: false`.
 
 ## Deploying to Kubernetes
 
@@ -232,6 +274,8 @@ See [`charts/kgazer/values.yaml`](charts/kgazer/values.yaml) for the full list o
 | `kgazer.server.port` | API server port | `8080` |
 | `kgazer.db.*` | PostgreSQL connection details | — |
 | `kgazer.compactedOnly` | Only consume topics with `cleanup.policy=compact` | `true` |
+| `kgazer.mcp.enabled` | Serve the MCP server at `/mcp` | `true` |
+| `kgazer.mcp.token` | Bearer token required by `/mcp` | — (no auth) |
 
 Environment variable overrides:
 
@@ -240,6 +284,7 @@ Environment variable overrides:
 | `KGAZER_DB_HOST` | `kgazer.db.host` |
 | `KGAZER_DB_PASSWORD` | `kgazer.db.password` |
 | `KGAZER_KAFKA_BOOTSTRAP_SERVERS` | All clusters' `bootstrapServers` |
+| `KGAZER_MCP_TOKEN` | `kgazer.mcp.token` |
 
 ## How It Works
 
@@ -318,7 +363,7 @@ A [chi](https://github.com/go-chi/chi) HTTP router exposing a REST API. Key endp
 | **Offset Reset** | `POST /api/topics/{topic}/consumer-groups/{group}/reset-offsets` | Reset offsets to earliest, latest, or specific values |
 | **Settings** | `GET /api/settings/info`, `GET /api/settings/orphaned-clusters`, `DELETE /api/settings/clusters/{cluster}` | Runtime stats, sanitised config, orphaned cluster management |
 
-Full API documentation is available in [`backend/openapi.yaml`](backend/openapi.yaml) (OpenAPI 3.0).
+Full API documentation is available in [`backend/openapi.yaml`](backend/openapi.yaml) (OpenAPI 3.0). The MCP server at `/mcp` wraps the same store queries; see [Connecting AI Agents](#connecting-ai-agents-mcp).
 
 ### Progress Tracking
 

@@ -60,6 +60,10 @@ func NewRouter(s *store.Store, t *status.Tracker, pt *progress.Tracker, admins *
 	r.Get("/api/topics/{topic}/consumer-groups/{group}", handleConsumerGroupLag(admins))
 	r.Post("/api/topics/{topic}/consumer-groups/{group}/reset-offsets", handleResetConsumerGroupOffsets(admins))
 
+	if cfg.KGazer.MCP.IsEnabled() {
+		r.Handle("/mcp", newMCPHandler(s, t, pt, admins, version, cfg.KGazer.MCP.Token))
+	}
+
 	return r
 }
 
@@ -426,6 +430,8 @@ func createAdminClient(cluster config.Cluster) (*kafka.AdminClient, error) {
 // one sequential broker round-trip per consumer group in the cluster.
 const maxConcurrentGroupLookups = 16
 
+var errKafkaTopicNotFound = errors.New("topic not found")
+
 func handleTopicConsumerGroups(admins *AdminClients) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		topic := chi.URLParam(r, "topic")
@@ -437,144 +443,152 @@ func handleTopicConsumerGroups(admins *AdminClients) http.HandlerFunc {
 			return
 		}
 
-		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-		defer cancel()
-
-		meta, err := admin.GetMetadata(&topic, false, 10000)
+		result, err := topicConsumerGroups(r.Context(), admin, topic)
+		if errors.Is(err, errKafkaTopicNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
 		if err != nil {
-			slog.Error("getting topic metadata", "error", err)
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to get topic metadata"})
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
-		}
-		topicMeta, ok := meta.Topics[topic]
-		if !ok {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": "topic not found"})
-			return
-		}
-
-		var partitions []kafka.TopicPartition
-		offsetSpecs := make(map[kafka.TopicPartition]kafka.OffsetSpec)
-		for _, p := range topicMeta.Partitions {
-			partitions = append(partitions, kafka.TopicPartition{Topic: &topic, Partition: p.ID})
-			offsetSpecs[kafka.TopicPartition{Topic: &topic, Partition: p.ID}] = kafka.LatestOffsetSpec
-		}
-
-		endResult, err := admin.ListOffsets(ctx, offsetSpecs)
-		if err != nil {
-			slog.Error("listing end offsets", "error", err)
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to get end offsets"})
-			return
-		}
-		endOffsets := make(map[int32]int64)
-		for tp, info := range endResult.ResultInfos {
-			if tp.Topic != nil && *tp.Topic == topic && info.Error.Code() == kafka.ErrNoError {
-				endOffsets[tp.Partition] = int64(info.Offset)
-			}
-		}
-
-		listResult, err := admin.ListConsumerGroups(ctx)
-		if err != nil {
-			slog.Error("listing consumer groups", "error", err)
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list consumer groups"})
-			return
-		}
-
-		var groupIDs []string
-		for _, g := range listResult.Valid {
-			groupIDs = append(groupIDs, g.GroupID)
-		}
-
-		if len(groupIDs) == 0 {
-			writeJSON(w, http.StatusOK, []consumerGroupInfo{})
-			return
-		}
-
-		descResult, err := admin.DescribeConsumerGroups(ctx, groupIDs)
-		if err != nil {
-			slog.Error("describing consumer groups", "error", err)
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to describe consumer groups"})
-			return
-		}
-
-		resultsByGroup := make([]*consumerGroupInfo, len(descResult.ConsumerGroupDescriptions))
-		sem := make(chan struct{}, maxConcurrentGroupLookups)
-		var wg sync.WaitGroup
-
-		for i, desc := range descResult.ConsumerGroupDescriptions {
-			if desc.Error.Code() != kafka.ErrNoError {
-				continue
-			}
-
-			wg.Add(1)
-			sem <- struct{}{}
-			go func(i int, desc kafka.ConsumerGroupDescription) {
-				defer wg.Done()
-				defer func() { <-sem }()
-
-				activeOnTopic := 0
-				for _, member := range desc.Members {
-					for _, tp := range member.Assignment.TopicPartitions {
-						if tp.Topic != nil && *tp.Topic == topic {
-							activeOnTopic++
-							break
-						}
-					}
-				}
-
-				offsetResult, lagErr := admin.ListConsumerGroupOffsets(ctx, []kafka.ConsumerGroupTopicPartitions{{
-					Group: desc.GroupID, Partitions: partitions,
-				}})
-
-				var totalLag int64
-				hasOffsets := false
-				if lagErr == nil && len(offsetResult.ConsumerGroupsTopicPartitions) > 0 {
-					for _, tp := range offsetResult.ConsumerGroupsTopicPartitions[0].Partitions {
-						if tp.Topic == nil || *tp.Topic != topic {
-							continue
-						}
-						end := endOffsets[tp.Partition]
-						var committed int64
-						if tp.Offset >= 0 {
-							hasOffsets = true
-							committed = int64(tp.Offset)
-						}
-						if lag := end - committed; lag > 0 {
-							totalLag += lag
-						}
-					}
-				}
-
-				if activeOnTopic == 0 && !hasOffsets {
-					return
-				}
-
-				resultsByGroup[i] = &consumerGroupInfo{
-					GroupID:       desc.GroupID,
-					MemberCount:   len(desc.Members),
-					State:         desc.State.String(),
-					ActiveOnTopic: activeOnTopic,
-					TotalLag:      totalLag,
-				}
-			}(i, desc)
-		}
-		wg.Wait()
-
-		var result []consumerGroupInfo
-		for _, info := range resultsByGroup {
-			if info != nil {
-				result = append(result, *info)
-			}
-		}
-
-		sort.Slice(result, func(i, j int) bool {
-			return result[i].GroupID < result[j].GroupID
-		})
-
-		if result == nil {
-			result = []consumerGroupInfo{}
 		}
 		writeJSON(w, http.StatusOK, result)
 	}
+}
+
+// Kafka errors are logged and replaced with client-safe messages.
+func topicConsumerGroups(ctx context.Context, admin *kafka.AdminClient, topic string) ([]consumerGroupInfo, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	meta, err := admin.GetMetadata(&topic, false, 10000)
+	if err != nil {
+		slog.Error("getting topic metadata", "error", err)
+		return nil, errors.New("failed to get topic metadata")
+	}
+	topicMeta, ok := meta.Topics[topic]
+	if !ok {
+		return nil, errKafkaTopicNotFound
+	}
+
+	var partitions []kafka.TopicPartition
+	offsetSpecs := make(map[kafka.TopicPartition]kafka.OffsetSpec)
+	for _, p := range topicMeta.Partitions {
+		partitions = append(partitions, kafka.TopicPartition{Topic: &topic, Partition: p.ID})
+		offsetSpecs[kafka.TopicPartition{Topic: &topic, Partition: p.ID}] = kafka.LatestOffsetSpec
+	}
+
+	endResult, err := admin.ListOffsets(ctx, offsetSpecs)
+	if err != nil {
+		slog.Error("listing end offsets", "error", err)
+		return nil, errors.New("failed to get end offsets")
+	}
+	endOffsets := make(map[int32]int64)
+	for tp, info := range endResult.ResultInfos {
+		if tp.Topic != nil && *tp.Topic == topic && info.Error.Code() == kafka.ErrNoError {
+			endOffsets[tp.Partition] = int64(info.Offset)
+		}
+	}
+
+	listResult, err := admin.ListConsumerGroups(ctx)
+	if err != nil {
+		slog.Error("listing consumer groups", "error", err)
+		return nil, errors.New("failed to list consumer groups")
+	}
+
+	var groupIDs []string
+	for _, g := range listResult.Valid {
+		groupIDs = append(groupIDs, g.GroupID)
+	}
+
+	if len(groupIDs) == 0 {
+		return []consumerGroupInfo{}, nil
+	}
+
+	descResult, err := admin.DescribeConsumerGroups(ctx, groupIDs)
+	if err != nil {
+		slog.Error("describing consumer groups", "error", err)
+		return nil, errors.New("failed to describe consumer groups")
+	}
+
+	resultsByGroup := make([]*consumerGroupInfo, len(descResult.ConsumerGroupDescriptions))
+	sem := make(chan struct{}, maxConcurrentGroupLookups)
+	var wg sync.WaitGroup
+
+	for i, desc := range descResult.ConsumerGroupDescriptions {
+		if desc.Error.Code() != kafka.ErrNoError {
+			continue
+		}
+
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(i int, desc kafka.ConsumerGroupDescription) {
+			defer wg.Done()
+			defer func() { <-sem }()
+
+			activeOnTopic := 0
+			for _, member := range desc.Members {
+				for _, tp := range member.Assignment.TopicPartitions {
+					if tp.Topic != nil && *tp.Topic == topic {
+						activeOnTopic++
+						break
+					}
+				}
+			}
+
+			offsetResult, lagErr := admin.ListConsumerGroupOffsets(ctx, []kafka.ConsumerGroupTopicPartitions{{
+				Group: desc.GroupID, Partitions: partitions,
+			}})
+
+			var totalLag int64
+			hasOffsets := false
+			if lagErr == nil && len(offsetResult.ConsumerGroupsTopicPartitions) > 0 {
+				for _, tp := range offsetResult.ConsumerGroupsTopicPartitions[0].Partitions {
+					if tp.Topic == nil || *tp.Topic != topic {
+						continue
+					}
+					end := endOffsets[tp.Partition]
+					var committed int64
+					if tp.Offset >= 0 {
+						hasOffsets = true
+						committed = int64(tp.Offset)
+					}
+					if lag := end - committed; lag > 0 {
+						totalLag += lag
+					}
+				}
+			}
+
+			if activeOnTopic == 0 && !hasOffsets {
+				return
+			}
+
+			resultsByGroup[i] = &consumerGroupInfo{
+				GroupID:       desc.GroupID,
+				MemberCount:   len(desc.Members),
+				State:         desc.State.String(),
+				ActiveOnTopic: activeOnTopic,
+				TotalLag:      totalLag,
+			}
+		}(i, desc)
+	}
+	wg.Wait()
+
+	var result []consumerGroupInfo
+	for _, info := range resultsByGroup {
+		if info != nil {
+			result = append(result, *info)
+		}
+	}
+
+	sort.Slice(result, func(i, j int) bool {
+		return result[i].GroupID < result[j].GroupID
+	})
+
+	if result == nil {
+		result = []consumerGroupInfo{}
+	}
+	return result, nil
 }
 
 func handleConsumerGroupLag(admins *AdminClients) http.HandlerFunc {
@@ -589,123 +603,132 @@ func handleConsumerGroupLag(admins *AdminClients) http.HandlerFunc {
 			return
 		}
 
-		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-		defer cancel()
-
-		meta, err := admin.GetMetadata(&topic, false, 10000)
+		detail, err := consumerGroupLag(r.Context(), admin, topic, group)
+		if errors.Is(err, errKafkaTopicNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
 		if err != nil {
-			slog.Error("getting topic metadata", "error", err)
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to get topic metadata"})
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
-		}
-		topicMeta, ok := meta.Topics[topic]
-		if !ok {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": "topic not found"})
-			return
-		}
-
-		var partitions []kafka.TopicPartition
-		for _, p := range topicMeta.Partitions {
-			partitions = append(partitions, kafka.TopicPartition{Topic: &topic, Partition: p.ID})
-		}
-
-		descResult, err := admin.DescribeConsumerGroups(ctx, []string{group})
-		if err != nil {
-			slog.Error("describing consumer group", "error", err)
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to describe consumer group"})
-			return
-		}
-
-		type memberInfo struct {
-			ConsumerID string
-			ClientID   string
-			Host       string
-		}
-		memberMap := make(map[int32]memberInfo)
-		detail := consumerGroupLagDetail{GroupID: group}
-
-		if len(descResult.ConsumerGroupDescriptions) > 0 {
-			desc := descResult.ConsumerGroupDescriptions[0]
-			detail.State = desc.State.String()
-			for _, member := range desc.Members {
-				assignedToTopic := false
-				for _, tp := range member.Assignment.TopicPartitions {
-					if tp.Topic != nil && *tp.Topic == topic {
-						assignedToTopic = true
-						memberMap[tp.Partition] = memberInfo{
-							ConsumerID: member.ConsumerID,
-							ClientID:   member.ClientID,
-							Host:       member.Host,
-						}
-					}
-				}
-				if assignedToTopic {
-					detail.ActiveMembers++
-				}
-			}
-		}
-
-		offsetResult, err := admin.ListConsumerGroupOffsets(ctx, []kafka.ConsumerGroupTopicPartitions{{
-			Group: group, Partitions: partitions,
-		}})
-		if err != nil {
-			slog.Error("listing consumer group offsets", "error", err)
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to get committed offsets"})
-			return
-		}
-
-		committedMap := make(map[int32]int64)
-		if len(offsetResult.ConsumerGroupsTopicPartitions) > 0 {
-			for _, tp := range offsetResult.ConsumerGroupsTopicPartitions[0].Partitions {
-				if tp.Topic != nil && *tp.Topic == topic && tp.Offset >= 0 {
-					committedMap[tp.Partition] = int64(tp.Offset)
-				}
-			}
-		}
-
-		offsetSpecs := make(map[kafka.TopicPartition]kafka.OffsetSpec)
-		for _, p := range topicMeta.Partitions {
-			offsetSpecs[kafka.TopicPartition{Topic: &topic, Partition: p.ID}] = kafka.LatestOffsetSpec
-		}
-		endResult, err := admin.ListOffsets(ctx, offsetSpecs)
-		if err != nil {
-			slog.Error("listing end offsets", "error", err)
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to get end offsets"})
-			return
-		}
-
-		for tp, info := range endResult.ResultInfos {
-			if tp.Topic == nil || *tp.Topic != topic || info.Error.Code() != kafka.ErrNoError {
-				continue
-			}
-			endOffset := int64(info.Offset)
-			committed := committedMap[tp.Partition]
-			lag := endOffset - committed
-			if lag < 0 {
-				lag = 0
-			}
-			mi := memberMap[tp.Partition]
-			detail.Partitions = append(detail.Partitions, partitionLag{
-				Partition:       tp.Partition,
-				CommittedOffset: committed,
-				EndOffset:       endOffset,
-				Lag:             lag,
-				ConsumerID:      mi.ConsumerID,
-				ClientID:        mi.ClientID,
-				Host:            mi.Host,
-			})
-			detail.TotalLag += lag
-		}
-
-		sort.Slice(detail.Partitions, func(i, j int) bool {
-			return detail.Partitions[i].Partition < detail.Partitions[j].Partition
-		})
-
-		if detail.Partitions == nil {
-			detail.Partitions = []partitionLag{}
 		}
 		writeJSON(w, http.StatusOK, detail)
 	}
+}
+
+// Kafka errors are logged and replaced with client-safe messages.
+func consumerGroupLag(ctx context.Context, admin *kafka.AdminClient, topic, group string) (consumerGroupLagDetail, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	meta, err := admin.GetMetadata(&topic, false, 10000)
+	if err != nil {
+		slog.Error("getting topic metadata", "error", err)
+		return consumerGroupLagDetail{}, errors.New("failed to get topic metadata")
+	}
+	topicMeta, ok := meta.Topics[topic]
+	if !ok {
+		return consumerGroupLagDetail{}, errKafkaTopicNotFound
+	}
+
+	var partitions []kafka.TopicPartition
+	for _, p := range topicMeta.Partitions {
+		partitions = append(partitions, kafka.TopicPartition{Topic: &topic, Partition: p.ID})
+	}
+
+	descResult, err := admin.DescribeConsumerGroups(ctx, []string{group})
+	if err != nil {
+		slog.Error("describing consumer group", "error", err)
+		return consumerGroupLagDetail{}, errors.New("failed to describe consumer group")
+	}
+
+	type memberInfo struct {
+		ConsumerID string
+		ClientID   string
+		Host       string
+	}
+	memberMap := make(map[int32]memberInfo)
+	detail := consumerGroupLagDetail{GroupID: group}
+
+	if len(descResult.ConsumerGroupDescriptions) > 0 {
+		desc := descResult.ConsumerGroupDescriptions[0]
+		detail.State = desc.State.String()
+		for _, member := range desc.Members {
+			assignedToTopic := false
+			for _, tp := range member.Assignment.TopicPartitions {
+				if tp.Topic != nil && *tp.Topic == topic {
+					assignedToTopic = true
+					memberMap[tp.Partition] = memberInfo{
+						ConsumerID: member.ConsumerID,
+						ClientID:   member.ClientID,
+						Host:       member.Host,
+					}
+				}
+			}
+			if assignedToTopic {
+				detail.ActiveMembers++
+			}
+		}
+	}
+
+	offsetResult, err := admin.ListConsumerGroupOffsets(ctx, []kafka.ConsumerGroupTopicPartitions{{
+		Group: group, Partitions: partitions,
+	}})
+	if err != nil {
+		slog.Error("listing consumer group offsets", "error", err)
+		return consumerGroupLagDetail{}, errors.New("failed to get committed offsets")
+	}
+
+	committedMap := make(map[int32]int64)
+	if len(offsetResult.ConsumerGroupsTopicPartitions) > 0 {
+		for _, tp := range offsetResult.ConsumerGroupsTopicPartitions[0].Partitions {
+			if tp.Topic != nil && *tp.Topic == topic && tp.Offset >= 0 {
+				committedMap[tp.Partition] = int64(tp.Offset)
+			}
+		}
+	}
+
+	offsetSpecs := make(map[kafka.TopicPartition]kafka.OffsetSpec)
+	for _, p := range topicMeta.Partitions {
+		offsetSpecs[kafka.TopicPartition{Topic: &topic, Partition: p.ID}] = kafka.LatestOffsetSpec
+	}
+	endResult, err := admin.ListOffsets(ctx, offsetSpecs)
+	if err != nil {
+		slog.Error("listing end offsets", "error", err)
+		return consumerGroupLagDetail{}, errors.New("failed to get end offsets")
+	}
+
+	for tp, info := range endResult.ResultInfos {
+		if tp.Topic == nil || *tp.Topic != topic || info.Error.Code() != kafka.ErrNoError {
+			continue
+		}
+		endOffset := int64(info.Offset)
+		committed := committedMap[tp.Partition]
+		lag := endOffset - committed
+		if lag < 0 {
+			lag = 0
+		}
+		mi := memberMap[tp.Partition]
+		detail.Partitions = append(detail.Partitions, partitionLag{
+			Partition:       tp.Partition,
+			CommittedOffset: committed,
+			EndOffset:       endOffset,
+			Lag:             lag,
+			ConsumerID:      mi.ConsumerID,
+			ClientID:        mi.ClientID,
+			Host:            mi.Host,
+		})
+		detail.TotalLag += lag
+	}
+
+	sort.Slice(detail.Partitions, func(i, j int) bool {
+		return detail.Partitions[i].Partition < detail.Partitions[j].Partition
+	})
+
+	if detail.Partitions == nil {
+		detail.Partitions = []partitionLag{}
+	}
+	return detail, nil
 }
 
 func handleResetConsumerGroupOffsets(admins *AdminClients) http.HandlerFunc {

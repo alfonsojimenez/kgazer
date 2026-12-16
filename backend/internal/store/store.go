@@ -586,10 +586,84 @@ type ListKeysParams struct {
 	Partitions  []int
 	MinOffset   int64
 	ValueFilter string
+	ValueRanges []ValueRange
 	Status      string
 	AsOf        *time.Time
 	Page        int
 	Limit       int
+}
+
+// ValueRange bounds a JSON field. Values that do not parse as the bounds' type
+// (number, timestamp or text) never match.
+type ValueRange struct {
+	Path []string
+	Gt   any
+	Gte  any
+	Lt   any
+	Lte  any
+}
+
+type rangeBound struct {
+	op    string
+	value any
+}
+
+func (r ValueRange) bounds() []rangeBound {
+	var out []rangeBound
+	for _, b := range []rangeBound{{">", r.Gt}, {">=", r.Gte}, {"<", r.Lt}, {"<=", r.Lte}} {
+		if b.value != nil {
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
+func rangeType(v any) (string, error) {
+	switch x := v.(type) {
+	case float64, int, int64:
+		return "numeric", nil
+	case string:
+		if _, err := time.Parse(time.RFC3339, x); err == nil {
+			return "timestamptz", nil
+		}
+		return "text", nil
+	default:
+		return "", fmt.Errorf("range bound %v must be a number or a string", v)
+	}
+}
+
+func (q *keysQuery) addRange(r ValueRange) ([]string, error) {
+	bounds := r.bounds()
+	if len(r.Path) == 0 || len(bounds) == 0 {
+		return nil, errors.New("a value range needs a field and at least one of gt, gte, lt, lte")
+	}
+	typ, err := rangeType(bounds[0].value)
+	if err != nil {
+		return nil, err
+	}
+	for _, b := range bounds[1:] {
+		if t, err := rangeType(b.value); err != nil || t != typ {
+			return nil, fmt.Errorf("all bounds of field %s must have the same type", strings.Join(r.Path, "."))
+		}
+	}
+
+	q.args = append(q.args, r.Path)
+	field := fmt.Sprintf("(body #>> $%d::text[])", len(q.args))
+	switch typ {
+	case "timestamptz":
+		// PostgreSQL also accepts words like 'now' or 'yesterday', which resolve to
+		// the query time, so only values starting with a calendar date are compared.
+		field = fmt.Sprintf(`(CASE WHEN %[1]s ~ '^\d{4}-\d{2}-\d{2}' AND pg_input_is_valid(%[1]s, 'timestamptz') THEN %[1]s END)::timestamptz`, field)
+	case "numeric":
+		// CASE keeps the cast from running (and failing) on values that are not numbers.
+		field = fmt.Sprintf("(CASE WHEN pg_input_is_valid(%[1]s, 'numeric') THEN %[1]s END)::numeric", field)
+	}
+	var conditions []string
+	for _, b := range bounds {
+		q.args = append(q.args, fmt.Sprint(b.value))
+		conditions = append(conditions, fmt.Sprintf("%s %s $%d::%s", field, b.op, len(q.args), typ))
+	}
+	return conditions, nil
 }
 
 type keysQuery struct {
@@ -621,7 +695,7 @@ func (s *Store) buildKeysQuery(ctx context.Context, cluster, topic string, p Lis
 		return nil, fmt.Errorf("getting topic: %w", err)
 	}
 
-	q.hasFilters = p.Search != "" || len(p.Partitions) > 0 || p.MinOffset > 0 || p.ValueFilter != "" || p.AsOf != nil || p.Status != KeyStatusAll
+	q.hasFilters = p.Search != "" || len(p.Partitions) > 0 || p.MinOffset > 0 || p.ValueFilter != "" || len(p.ValueRanges) > 0 || p.AsOf != nil || p.Status != KeyStatusAll
 
 	conditions := []string{"topic_id = $1"}
 	q.args = []interface{}{q.topicID}
@@ -678,6 +752,14 @@ func (s *Store) buildKeysQuery(ctx context.Context, cluster, topic string, p Lis
 		conditions = append(conditions, fmt.Sprintf("body @> $%d::jsonb", len(q.args)))
 	}
 
+	for _, r := range p.ValueRanges {
+		rangeConditions, err := q.addRange(r)
+		if err != nil {
+			return nil, err
+		}
+		conditions = append(conditions, rangeConditions...)
+	}
+
 	q.where = "WHERE " + strings.Join(conditions, " AND ")
 
 	sortColumn := "last_updated"
@@ -697,7 +779,7 @@ func (s *Store) buildKeysQuery(ctx context.Context, cluster, topic string, p Lis
 
 func (q *keysQuery) isOnlyLiveFilter(p ListKeysParams) bool {
 	return p.Status == KeyStatusLive && p.Search == "" && len(p.Partitions) == 0 &&
-		p.MinOffset == 0 && p.ValueFilter == "" && p.AsOf == nil
+		p.MinOffset == 0 && p.ValueFilter == "" && len(p.ValueRanges) == 0 && p.AsOf == nil
 }
 
 func (s *Store) readOnlyTx(ctx context.Context, valueFilter string) (pgx.Tx, error) {
@@ -801,6 +883,91 @@ func (s *Store) ListKeys(ctx context.Context, cluster, topic string, p ListKeysP
 	return keys, total, dataErr
 }
 
+type GroupCount struct {
+	Value any `json:"value"`
+	Count int `json:"count"`
+}
+
+type KeyCount struct {
+	Total int
+	// Groups are sorted largest first and capped at maxGroups. Keys missing the
+	// field are grouped under a nil value. Array fields are counted per element,
+	// so a key can be in several groups; an empty array counts under [].
+	Groups        []GroupCount
+	GroupsOmitted bool
+}
+
+func (s *Store) CountKeys(ctx context.Context, cluster, topic string, p ListKeysParams, groupBy []string, maxGroups int) (KeyCount, error) {
+	q, err := s.buildKeysQuery(ctx, cluster, topic, p)
+	if err != nil {
+		return KeyCount{}, err
+	}
+	if !q.hasFilters && len(groupBy) == 0 {
+		return KeyCount{Total: q.keyCount}, nil
+	}
+
+	tx, err := s.readOnlyTx(ctx, p.ValueFilter)
+	if err != nil {
+		return KeyCount{}, err
+	}
+	defer tx.Rollback(ctx)
+
+	var result KeyCount
+	if len(groupBy) == 0 {
+		err := tx.QueryRow(ctx, fmt.Sprintf("SELECT COUNT(*) FROM %s %s", q.source, q.where), q.args...).Scan(&result.Total)
+		if err != nil {
+			return KeyCount{}, fmt.Errorf("counting keys: %w", err)
+		}
+		return result, nil
+	}
+
+	args := append(append([]interface{}{}, q.args...), groupBy, maxGroups+1)
+	groupIdx, limitIdx := len(args)-1, len(args)
+	// One pass over the matching keys: "matched" counts keys for the total and
+	// "grouped" fans array fields out to one row per element.
+	rows, err := tx.Query(ctx, fmt.Sprintf(`
+		WITH matched AS MATERIALIZED (
+			SELECT body #> $%[1]d::text[] AS field FROM %[2]s %[3]s
+		), grouped AS (
+			SELECT e.value, COUNT(*)::int AS count
+			FROM matched, LATERAL (
+				SELECT elem AS value FROM jsonb_array_elements(field) elem WHERE jsonb_typeof(field) = 'array'
+				UNION ALL
+				SELECT field WHERE field IS NULL OR jsonb_typeof(field) <> 'array' OR field = '[]'
+			) e
+			GROUP BY 1
+		)
+		SELECT g.value, g.count, (SELECT COUNT(*)::int FROM matched)
+		FROM grouped g ORDER BY g.count DESC, g.value::text LIMIT $%[4]d`,
+		groupIdx, q.source, q.where, limitIdx), args...)
+	if err != nil {
+		return KeyCount{}, fmt.Errorf("grouping keys: %w", err)
+	}
+	defer rows.Close()
+
+	result.Groups = []GroupCount{}
+	for rows.Next() {
+		var g GroupCount
+		var raw []byte
+		if err := rows.Scan(&raw, &g.Count, &result.Total); err != nil {
+			return KeyCount{}, fmt.Errorf("scanning group: %w", err)
+		}
+		if raw != nil {
+			if err := json.Unmarshal(raw, &g.Value); err != nil {
+				return KeyCount{}, fmt.Errorf("decoding group value: %w", err)
+			}
+		}
+		result.Groups = append(result.Groups, g)
+	}
+	if err := rows.Err(); err != nil {
+		return KeyCount{}, err
+	}
+	if len(result.Groups) > maxGroups {
+		result.Groups, result.GroupsOmitted = result.Groups[:maxGroups], true
+	}
+	return result, nil
+}
+
 type ExportedKey struct {
 	KeySummary
 	Body json.RawMessage `json:"body"`
@@ -898,6 +1065,59 @@ func (s *Store) GetKeyHistory(ctx context.Context, cluster, topic, key string, p
 	}
 
 	return messages, total, nil
+}
+
+// SimilarKeys catches lookups that missed because of letter case or invisible
+// prefix bytes from binary key encodings. LIKE wildcards in key are escaped.
+func (s *Store) SimilarKeys(ctx context.Context, cluster, topic, key string, limit int) ([]string, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT key FROM keys
+		WHERE topic_id = (SELECT id FROM topics WHERE cluster = $1 AND name = $2)
+		  AND key ILIKE '%' || replace(replace(replace($3, '\', '\\'), '%', '\%'), '_', '\_') || '%'
+		ORDER BY length(key), key
+		LIMIT $4`, cluster, topic, key, limit)
+	if err != nil {
+		return nil, fmt.Errorf("finding similar keys: %w", err)
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
+type MessageRef struct {
+	Partition int32
+	Offset    int64
+}
+
+// GetMessageBodies looks up bodies by position, so it returns the exact version a
+// key listing (including an as_of snapshot) points at.
+func (s *Store) GetMessageBodies(ctx context.Context, cluster, topic string, refs []MessageRef) (map[MessageRef]json.RawMessage, error) {
+	partitions := make([]int32, len(refs))
+	offsets := make([]int64, len(refs))
+	for i, r := range refs {
+		partitions[i], offsets[i] = r.Partition, r.Offset
+	}
+
+	rows, err := s.pool.Query(ctx, `
+		SELECT m.partition, m.offset_id, m.body
+		FROM messages m
+		JOIN unnest($3::int[], $4::bigint[]) AS r(partition, offset_id)
+		  ON m.partition = r.partition AND m.offset_id = r.offset_id
+		WHERE m.topic_id = (SELECT id FROM topics WHERE cluster = $1 AND name = $2)`,
+		cluster, topic, partitions, offsets)
+	if err != nil {
+		return nil, fmt.Errorf("querying message bodies: %w", err)
+	}
+	defer rows.Close()
+
+	bodies := make(map[MessageRef]json.RawMessage, len(refs))
+	for rows.Next() {
+		var ref MessageRef
+		var body json.RawMessage
+		if err := rows.Scan(&ref.Partition, &ref.Offset, &body); err != nil {
+			return nil, fmt.Errorf("scanning message body: %w", err)
+		}
+		bodies[ref] = body
+	}
+	return bodies, rows.Err()
 }
 
 type TimelinePoint struct {
