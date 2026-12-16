@@ -4,6 +4,21 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-16
+
+### Added
+
+- MCP server at `/mcp` (Streamable HTTP) so AI agents such as OpenCode, Claude Code and Cursor can query KGazer. Read-only tools: `list_clusters`, `list_topics`, `get_topic`, `search_keys`, `count_keys`, `get_key`, `get_key_history`, `compare_keys` and `get_consumer_groups`. Responses are paginated and large values truncated; searches and counts give up after 20 seconds
+- Value range filters (`value_ranges`, comparing numbers, timestamps or text), counting with an optional `group_by` breakdown (array fields counted per element) and field selection (`fields`) in the MCP tools
+- "Not found" errors from the MCP tools suggest the closest cluster, topic or key names, including keys that differ only in case or have invisible prefix bytes
+- `kgazer.mcp.enabled` (default `true`) and `kgazer.mcp.token` / `KGAZER_MCP_TOKEN` to disable the endpoint or require a bearer token
+
+### Fixed
+
+- The backend could crash (librdkafka assertion `eonce->refcnt > 0`) when the topic and watermark syncs created and closed a Kafka client every cycle while brokers dropped connections. Each cluster now keeps one long-lived admin client and one watermark consumer
+- Consumer-group lookups run at most 4 at a time instead of 16, and each consumer-group request to Kafka has a 10-second timeout, making the same librdkafka crash much less likely when many requests fail at once (upstream issue confluentinc/librdkafka#4605)
+- The Docker Compose backend service now restarts automatically (`restart: unless-stopped`), so a crash causes a few seconds of downtime instead of a 502 until restarted by hand
+
 ## [1.3.0] - 2026-11-24
 
 ### Added
