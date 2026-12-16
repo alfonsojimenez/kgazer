@@ -426,9 +426,17 @@ func createAdminClient(cluster config.Cluster) (*kafka.AdminClient, error) {
 // maxConcurrentGroupLookups bounds how many ListConsumerGroupOffsets calls
 // run in parallel when scanning every consumer group in the cluster for
 // activity on a topic. The confluent-kafka-go API only supports looking up
-// offsets for one consumer group per call, so without this the endpoint made
-// one sequential broker round-trip per consumer group in the cluster.
-const maxConcurrentGroupLookups = 16
+// offsets for one consumer group per call, so some parallelism keeps the
+// endpoint fast on clusters with many groups. It is kept low because librdkafka
+// aborts the process (eonce->refcnt > 0 assertion, librdkafka#4605) when many
+// in-flight coordinator requests fail or time out together; fewer concurrent
+// requests make that much less likely.
+const maxConcurrentGroupLookups = 4
+
+// groupRequestTimeout bounds each coordinator request (DescribeConsumerGroups,
+// ListConsumerGroupOffsets) so a slow broker fails one request cleanly instead
+// of leaving many in flight until they all expire at once.
+var groupRequestTimeout = kafka.SetAdminRequestTimeout(10 * time.Second)
 
 var errKafkaTopicNotFound = errors.New("topic not found")
 
@@ -490,7 +498,7 @@ func topicConsumerGroups(ctx context.Context, admin *kafka.AdminClient, topic st
 		}
 	}
 
-	listResult, err := admin.ListConsumerGroups(ctx)
+	listResult, err := admin.ListConsumerGroups(ctx, groupRequestTimeout)
 	if err != nil {
 		slog.Error("listing consumer groups", "error", err)
 		return nil, errors.New("failed to list consumer groups")
@@ -505,7 +513,7 @@ func topicConsumerGroups(ctx context.Context, admin *kafka.AdminClient, topic st
 		return []consumerGroupInfo{}, nil
 	}
 
-	descResult, err := admin.DescribeConsumerGroups(ctx, groupIDs)
+	descResult, err := admin.DescribeConsumerGroups(ctx, groupIDs, groupRequestTimeout)
 	if err != nil {
 		slog.Error("describing consumer groups", "error", err)
 		return nil, errors.New("failed to describe consumer groups")
@@ -538,7 +546,7 @@ func topicConsumerGroups(ctx context.Context, admin *kafka.AdminClient, topic st
 
 			offsetResult, lagErr := admin.ListConsumerGroupOffsets(ctx, []kafka.ConsumerGroupTopicPartitions{{
 				Group: desc.GroupID, Partitions: partitions,
-			}})
+			}}, groupRequestTimeout)
 
 			var totalLag int64
 			hasOffsets := false
@@ -636,7 +644,7 @@ func consumerGroupLag(ctx context.Context, admin *kafka.AdminClient, topic, grou
 		partitions = append(partitions, kafka.TopicPartition{Topic: &topic, Partition: p.ID})
 	}
 
-	descResult, err := admin.DescribeConsumerGroups(ctx, []string{group})
+	descResult, err := admin.DescribeConsumerGroups(ctx, []string{group}, groupRequestTimeout)
 	if err != nil {
 		slog.Error("describing consumer group", "error", err)
 		return consumerGroupLagDetail{}, errors.New("failed to describe consumer group")
@@ -673,7 +681,7 @@ func consumerGroupLag(ctx context.Context, admin *kafka.AdminClient, topic, grou
 
 	offsetResult, err := admin.ListConsumerGroupOffsets(ctx, []kafka.ConsumerGroupTopicPartitions{{
 		Group: group, Partitions: partitions,
-	}})
+	}}, groupRequestTimeout)
 	if err != nil {
 		slog.Error("listing consumer group offsets", "error", err)
 		return consumerGroupLagDetail{}, errors.New("failed to get committed offsets")
@@ -752,7 +760,7 @@ func handleResetConsumerGroupOffsets(admins *AdminClients) http.HandlerFunc {
 		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 		defer cancel()
 
-		descResult, err := admin.DescribeConsumerGroups(ctx, []string{group})
+		descResult, err := admin.DescribeConsumerGroups(ctx, []string{group}, groupRequestTimeout)
 		if err != nil {
 			slog.Error("describing consumer group", "error", err)
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to describe consumer group"})
@@ -834,7 +842,7 @@ func handleResetConsumerGroupOffsets(admins *AdminClients) http.HandlerFunc {
 
 		alterResult, err := admin.AlterConsumerGroupOffsets(ctx, []kafka.ConsumerGroupTopicPartitions{{
 			Group: group, Partitions: newPartitions,
-		}})
+		}}, groupRequestTimeout)
 		if err != nil {
 			slog.Error("altering consumer group offsets", "error", err)
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to reset offsets"})
